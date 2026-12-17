@@ -9,12 +9,14 @@
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QTimer>
 #include <QWheelEvent>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <iterator>
 
 // ─── Constructor / destructor ─────────────────────────────────────────────────
 
@@ -39,6 +41,27 @@ Orbital3DView::Orbital3DView(const QString& title, QWidget* parent)
         "}"
     );
     titleLabel_->setGeometry(0, 0, width(), titleLabel_->height());
+
+    fpsLabel_ = new QLabel(this);
+    fpsLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    fpsLabel_->setAttribute(Qt::WA_TransparentForMouseEvents);
+    fpsLabel_->setStyleSheet(
+        "QLabel {"
+        "  background: transparent;"
+        "  color: #7fd07f;"
+        "  font-family: monospace;"
+        "  font-size: 10px;"
+        "  padding: 0 8px;"
+        "}"
+    );
+    layoutFpsLabel();
+    fpsLabel_->raise();
+
+    fpsClock_.start();
+    auto* fpsTimer = new QTimer(this);
+    connect(fpsTimer, &QTimer::timeout, this, &Orbital3DView::updateFpsLabel);
+    fpsTimer->start(250);
+    updateFpsLabel();
 }
 
 Orbital3DView::~Orbital3DView() {
@@ -52,6 +75,7 @@ Orbital3DView::~Orbital3DView() {
     if (haloVbo_.isCreated()) haloVbo_.destroy();
     if (haloEbo_.isCreated()) haloEbo_.destroy();
     if (haloVao_.isCreated()) haloVao_.destroy();
+    if (gpuQueries_[0]) glDeleteQueries(kGpuQueryCount, gpuQueries_);
     doneCurrent();
 }
 
@@ -97,6 +121,91 @@ void Orbital3DView::resizeEvent(QResizeEvent* e) {
     QOpenGLWidget::resizeEvent(e);
     if (statsLabel_) statsLabel_->setGeometry(0, height() - statsLabel_->height(), width(), statsLabel_->height());
     if (titleLabel_) titleLabel_->setGeometry(0, 0, width(), titleLabel_->height());
+    layoutFpsLabel();
+}
+
+// ─── FPS readout ──────────────────────────────────────────────────────────────
+
+namespace {
+/// Sliding window over which the frame rate is averaged.
+constexpr qint64 kFpsWindowMs = 1000;
+}
+
+void Orbital3DView::layoutFpsLabel() {
+    if (!fpsLabel_ || !titleLabel_) return;
+    constexpr int kFpsWidth = 200;
+    fpsLabel_->setGeometry(std::max(0, width() - kFpsWidth), 0, kFpsWidth, titleLabel_->height());
+}
+
+void Orbital3DView::recordFrame() {
+    frameTimesMs_.push_back(fpsClock_.elapsed());
+}
+
+int Orbital3DView::beginGpuTimer() {
+    if (!gpuQueries_[0]) return -1;
+    for (int i = 0; i < kGpuQueryCount; i++) {
+        if (gpuQueryPending_[i]) continue;
+        glBeginQuery(GL_TIME_ELAPSED, gpuQueries_[i]);
+        return i;
+    }
+    return -1;  // every query still in flight: skip timing this frame
+}
+
+void Orbital3DView::endGpuTimer(int slot) {
+    if (slot < 0) return;
+    glEndQuery(GL_TIME_ELAPSED);
+    gpuQueryPending_[slot] = true;
+}
+
+void Orbital3DView::collectGpuTimers() {
+    for (int i = 0; i < kGpuQueryCount; i++) {
+        if (!gpuQueryPending_[i]) continue;
+        GLint available = 0;
+        glGetQueryObjectiv(gpuQueries_[i], GL_QUERY_RESULT_AVAILABLE, &available);
+        if (!available) continue;
+        GLuint64 ns = 0;
+        glGetQueryObjectui64v(gpuQueries_[i], GL_QUERY_RESULT, &ns);
+        gpuQueryPending_[i] = false;
+        lastGpuMs_ = double(ns) * 1e-6;
+        gpuSamples_.emplace_back(fpsClock_.elapsed(), lastGpuMs_);
+    }
+}
+
+void Orbital3DView::updateFpsLabel() {
+    // Results of the last frames before the view went idle are only read here.
+    if (std::any_of(std::begin(gpuQueryPending_), std::end(gpuQueryPending_),
+                    [](bool p) { return p; })
+        && context() && context()->isValid()) {
+        makeCurrent();
+        collectGpuTimers();
+        doneCurrent();
+    }
+
+    const qint64 now = fpsClock_.elapsed();
+    while (!frameTimesMs_.empty() && now - frameTimesMs_.front() > kFpsWindowMs)
+        frameTimesMs_.pop_front();
+    while (!gpuSamples_.empty() && now - gpuSamples_.front().first > kFpsWindowMs)
+        gpuSamples_.pop_front();
+
+    // Mean GPU scene time over the window; the last known value while idle.
+    QString gpuText;
+    if (!gpuSamples_.empty()) {
+        double sum = 0.0;
+        for (const auto& s : gpuSamples_) sum += s.second;
+        gpuText = QString("GPU %1 ms").arg(sum / double(gpuSamples_.size()), 0, 'f', 2);
+    } else if (lastGpuMs_ >= 0.0) {
+        gpuText = QString("GPU %1 ms").arg(lastGpuMs_, 0, 'f', 2);
+    }
+
+    QString fpsText = "idle";
+    if (frameTimesMs_.size() >= 2) {
+        // Mean interval between consecutive frames in the window.
+        const double spanMs = double(frameTimesMs_.back() - frameTimesMs_.front());
+        const double frameMs = spanMs / double(frameTimesMs_.size() - 1);
+        if (frameMs > 0.0) fpsText = QString("%1 FPS").arg(1000.0 / frameMs, 0, 'f', 0);
+    }
+
+    fpsLabel_->setText(gpuText.isEmpty() ? fpsText : fpsText + "  " + gpuText);
 }
 
 void Orbital3DView::resetCamera() {
@@ -131,6 +240,8 @@ void Orbital3DView::initializeGL() {
     initLightPrograms();
     buildOrbMesh();
     buildHaloMesh();
+
+    glGenQueries(kGpuQueryCount, gpuQueries_);
 }
 
 void Orbital3DView::resizeGL(int w, int h) {
@@ -138,6 +249,9 @@ void Orbital3DView::resizeGL(int w, int h) {
 }
 
 void Orbital3DView::paintGL() {
+    recordFrame();
+    collectGpuTimers();
+
     // Deferred GL uploads (safe: we are now inside a valid GL context)
     if (mesh_ && meshDirty_) {
         if (buildMeshBuffers())
@@ -159,8 +273,11 @@ void Orbital3DView::paintGL() {
         return;
     }
 
+    // GPU time covers only the scene itself, not uploads or the pick pass in afterFrame().
+    const int gpuSlot = beginGpuTimer();
     paintScene();
     drawLightOrb();
+    endGpuTimer(gpuSlot);
     afterFrame();
 }
 

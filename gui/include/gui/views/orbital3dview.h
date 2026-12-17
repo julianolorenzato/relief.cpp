@@ -15,6 +15,9 @@
 #include <QMatrix4x4>
 #include <QPoint>
 #include <QString>
+#include <QElapsedTimer>
+#include <deque>
+#include <utility>
 #include <glm/glm.hpp>
 #include "relief/mesh.h"
 #include "relief/textures.h"
@@ -147,6 +150,59 @@ protected:
 
 private:
     QLabel *titleLabel_ = nullptr;
+
+    /// FPS readout drawn at the right end of the title bar.
+    QLabel *fpsLabel_ = nullptr;
+    /// Monotonic clock started at construction; frame timestamps are taken from it.
+    QElapsedTimer fpsClock_;
+    /// Timestamps (ms, from fpsClock_) of the frames rendered within the last FPS window.
+    std::deque<qint64> frameTimesMs_;
+    /**
+     * @brief Records a rendered frame. Called at the start of every paintGL().
+     */
+    void recordFrame();
+    /**
+     * @brief Drops samples older than the FPS window and refreshes fpsLabel_.
+     *
+     * Runs on a periodic timer so the readout decays to "idle" when the view
+     * stops repainting (rendering is on demand, not continuous). Also collects
+     * GPU timer results still in flight from the last frames.
+     */
+    void updateFpsLabel();
+
+    /// Number of GL_TIME_ELAPSED query objects cycled through, so a frame never
+    /// waits on the GPU for a previous frame's result.
+    static constexpr int kGpuQueryCount = 4;
+    /// GL query object names (0 until created in initializeGL()).
+    GLuint gpuQueries_[kGpuQueryCount] = {};
+    /// True while the matching query has been issued but its result not yet read.
+    bool gpuQueryPending_[kGpuQueryCount] = {};
+    /// GPU times of the scene (paintScene() + light orb), as (timestamp ms, gpu ms)
+    /// pairs within the last FPS window.
+    std::deque<std::pair<qint64, double>> gpuSamples_;
+    /// Most recent GPU scene time in ms, kept for display while the view is idle.
+    double lastGpuMs_ = -1.0;
+    /**
+     * @brief Starts timing the scene on a free GPU query, if any.
+     * @return Index of the started query, or -1 if all are still in flight.
+     */
+    int beginGpuTimer();
+    /**
+     * @brief Ends the GPU query started by beginGpuTimer().
+     * @param slot Index returned by beginGpuTimer(); ignored if -1.
+     */
+    void endGpuTimer(int slot);
+    /**
+     * @brief Reads every finished GPU query without blocking and records its sample.
+     *
+     * Requires a current GL context.
+     */
+    void collectGpuTimers();
+    /**
+     * @brief Positions fpsLabel_ at the right end of the title bar.
+     */
+    void layoutFpsLabel();
+
     /// Refreshes the "N faces / N vertices" stats label from mesh_. Called by setMesh().
     void updateStatsLabel();
     /// Uploads mesh_'s vertex/index buffers and recomputes its bounds and normalization.
